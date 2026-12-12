@@ -69,6 +69,17 @@ from .learner import (
 )
 from .models import async_generate_data
 from .fileio import async_run
+from .actions import (
+    FetchError,
+    async_answering_actions,
+    async_prefetch,
+    async_prefetch_spec,
+    cached_variables,
+    describe_actions,
+    fetch_entities,
+    parse_fetch,
+    shape_of,
+)
 from .judge import Choice, JudgeError, Noul, async_ask, has_judge
 from .upstream import reference
 from .observer import Turn
@@ -125,6 +136,9 @@ ${entities}
 THE ATTRIBUTES OF THE ENTITIES THIS REQUEST IS ABOUT
 ${attributes}
 
+ACTIONS THAT ONLY RETURN DATA (a template may call these before it renders - see "fetch")
+${actions}
+
 An attribute is read with state_attr('<entity_id>', '<attribute>'), and a nested value reads
 straight from the shape above: a list is indexed and a dictionary's keys take a dot, so
 `state_attr('weather.home', 'forecast_daily')[0].temperature` is one day's high. **Never
@@ -175,6 +189,14 @@ Everything else is fixed wording, so the template must name the entities it read
 directly - for "when was the office light last switched on", read light.office_light, do
 not try to look up a light from a variable. A template that reads a variable nothing
 defines (and no slot declares) renders a polite failure forever and will be refused.
+
+When the data the answer needs is in no entity's state or attributes but one of the actions
+above returns it (a weather forecast, calendar events, a to-do list), set "fetch" to a JSON
+list of those actions: [{"action": "weather.get_forecasts", "target": {"entity_id":
+"weather.home"}, "data": {"type": "daily"}, "as": "daily"}]. Each response is a template
+variable, keyed by entity id: `daily['weather.home'].forecast[1]` is tomorrow. No templates
+inside data; let the slot pick the part of the response to read. Only these actions are
+allowed, because they only return data.
 
 - "ignore": everything else - a one-off, something that depends on a live value no
   template can read, something needing judgement or conversation, or anything you are not
@@ -234,6 +256,13 @@ GENERALIZE_STRUCTURE = {
     },
     "utterances": {
         "description": "one phrasing per line, the person's own words first",
+        "selector": {"text": {"multiline": True}},
+    },
+    "fetch": {
+        "description": (
+            "for create, only when the answer needs data that one of the listed response-only "
+            "actions returns: a JSON list of {action, target, data, as}; empty otherwise"
+        ),
         "selector": {"text": {"multiline": True}},
     },
     "slots": {
@@ -751,7 +780,12 @@ def _intent_catalogue(
         if takes := reference(language, name):
             line += f" (reads: {takes})"
         if (spec := learned.get(name)) is not None:
-            line += f" (it answers: {_render(hass, spec.response or spec.template, slot_sample(spec.slots))[:160]!r})"
+            said = _render(
+                hass,
+                spec.response or spec.template,
+                {**cached_variables(spec.fetch), **slot_sample(spec.slots)},
+            )
+            line += f" (it answers: {said[:160]!r})"
         lines.append(line)
     return "\n".join(lines) or "(none)"
 
@@ -821,6 +855,9 @@ async def _generalize(
         ),
         entities=_exposed_entities(hass),
         attributes=_prompt_attributes(hass, row.utterance),
+        actions=describe_actions(
+            await async_answering_actions(hass, _fetchable_entities(hass, row.utterance), limit=10)
+        ),
         correction=f"\n\nCORRECTION: {correction}" if correction else "",
     )
 
@@ -915,6 +952,7 @@ async def _generalize(
                 note="generalised from conversation",
                 source=row.agent_id or "conversation",
                 slots=_slot_lines(payload.get("slots")) or None,
+                fetch=_fetch_field(payload.get("fetch")),
             )
         except LearnerError as err:
             row.state = "ignored"
@@ -956,6 +994,25 @@ async def _generalize(
     row.note = reason or "not worth answering locally"
     await async_save(hass, entry)
     return {"action": "ignore", "reason": row.note}
+
+
+def _fetchable_entities(hass: HomeAssistant, utterance: str) -> set[str]:
+    """The entities a fetch could target for this request: the ones it names, and the
+    exposed weather, calendar and to-do entities (whose data lives behind actions)."""
+    found = set(_named_exposed_entities(hass, utterance))
+    for state in hass.states.async_all(("weather", "calendar", "todo")):
+        if async_should_expose(hass, "conversation", state.entity_id):
+            found.add(state.entity_id)
+    return found
+
+
+def _fetch_field(value: Any) -> list[dict[str, Any]] | None:
+    """The model's `fetch` text as a list, or None for none. A malformed one becomes a
+    refusal of the create (with the reason), not a silently dropped fetch."""
+    try:
+        return parse_fetch(value) or None
+    except FetchError as err:
+        raise LearnerError(str(err)) from err
 
 
 def _utterance_lines(value: Any, fallback: str) -> list[str]:
@@ -1133,7 +1190,10 @@ def _render(
 
 
 def _render_for_people(
-    hass: HomeAssistant, template: str, sample: dict[str, str] | None = None
+    hass: HomeAssistant,
+    template: str,
+    sample: dict[str, str] | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     """What a template says for each person the house knows, and for nobody speaking.
 
@@ -1148,10 +1208,12 @@ def _render_for_people(
 
     ``sample`` fills each declared slot with one of its values, so a template that reads a
     slot is judged on a real answer instead of on the blanks an undefined name renders as.
+    ``extra`` is what the intent's fetch returned, defined as it is when the intent answers.
     """
     base = dict(sample or {})
+    fetched = dict(extra or {})
     rendered: dict[str, str] = {
-        "(nobody speaking)": _render(hass, template, {**base, "slots": base})
+        "(nobody speaking)": _render(hass, template, {**base, "slots": base, **fetched})
     }
     for state in sorted(hass.states.async_all("person"), key=lambda item: item.entity_id):
         name = state.attributes.get("friendly_name") or state.name
@@ -1160,6 +1222,8 @@ def _render_for_people(
             template,
             {
                 **base,
+                "slots": base,
+                **fetched,
                 "user_name": name,
                 "person_name": name,
                 "person_entity_id": state.entity_id,
@@ -1222,16 +1286,19 @@ def _rendered_variants(hass: HomeAssistant, spec: Any) -> dict[str, str]:
     # What the house says: a learned intent's reply is the text it renders, and the field named
     # `template` can be an older wording the store kept from before someone asked for another.
     seen = spec.response or spec.template
+    fetched = cached_variables(getattr(spec, "fetch", None))
+    if getattr(spec, "steps", None):
+        return {"(after running its steps)": seen}
     if not sample:
-        return _render_for_people(hass, seen)
+        return _render_for_people(hass, seen, None, fetched)
     out: dict[str, str] = {}
-    without = _render_for_people(hass, seen)
+    without = _render_for_people(hass, seen, None, fetched)
     out.update({f"with no slot given - {who}": says for who, says in without.items()})
     shown = ", ".join(f"{name}={value}" for name, value in sample.items())
     out.update(
         {
             f"with {shown} - {who}": says
-            for who, says in _render_for_people(hass, seen, sample).items()
+            for who, says in _render_for_people(hass, seen, sample, fetched).items()
         }
     )
     return out
@@ -1372,6 +1439,7 @@ async def async_screen_learning(
     """
     if not has_judge(entry):
         return None
+    await async_prefetch_spec(hass, spec)
     learned = await async_run(hass, learned_phrases, hass, language_of(entry))
     state = _screen_state(
         hass,
@@ -2010,10 +2078,13 @@ def reply_problems(text: str) -> list[str]:
 
 
 def reply_problems_for(
-    hass: HomeAssistant, source: str, sample: dict[str, str] | None = None
+    hass: HomeAssistant,
+    source: str,
+    sample: dict[str, str] | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> dict[str, list[str]]:
     """Which of the people this answer is for hear something that does not read well."""
-    heard = _render_for_people(hass, source, sample)
+    heard = _render_for_people(hass, source, sample, extra)
     people = {who: text for who, text in heard.items() if who != "(nobody speaking)"}
     if not people:
         people = heard
@@ -2049,8 +2120,10 @@ async def async_change_response(
         return {**result, "says": response}
     source = spec.response or spec.template
     sample = slot_sample(getattr(spec, "slots", None))
-    heard = _render_for_people(hass, source, sample)
-    complaints = reply_problems_for(hass, source, sample)
+    await async_prefetch_spec(hass, spec)
+    fetched = cached_variables(spec.fetch)
+    heard = _render_for_people(hass, source, sample, fetched)
+    complaints = reply_problems_for(hass, source, sample, fetched)
     says = heard.get("Sam") or next(iter(heard.values()), "")
 
     screen = await async_screen_learning(hass, entry, None, spec)
@@ -2074,14 +2147,14 @@ async def async_change_response(
         await async_set_response(hass, entry, name, fixed)
     except LearnerError as err:
         return {**result, "says": says, "wording": problem, "polish": f"refused: {err}"}
-    polished_hears = _render_for_people(hass, fixed, sample)
+    polished_hears = _render_for_people(hass, fixed, sample, fetched)
     return {
         **result,
         "wording": problem,
         "polish": "rewritten",
         "was": says,
         "says": polished_hears.get("Sam") or next(iter(polished_hears.values()), ""),
-        "still_awkward": reply_problems_for(hass, fixed, sample),
+        "still_awkward": reply_problems_for(hass, fixed, sample, fetched),
     }
 
 
@@ -2164,7 +2237,7 @@ async def async_polish_sentence(
 
 
 async def async_check_installed(
-    hass: HomeAssistant, entry: ConfigEntry
+    hass: HomeAssistant, entry: ConfigEntry, *, only: set[str] | None = None
 ) -> list[dict[str, Any]]:
     """Run the checks a new learning gets over the ones already installed.
 
@@ -2173,29 +2246,53 @@ async def async_check_installed(
     renders the word "unknown" and the house says it out loud. This is the same two checks
     (mechanical, then how it reads), applied to what is already there.
 
-    Reported, not repaired: repairing means a model call per intent, and a component that
-    rewrites the house on every restart is worse than one that names what is wrong.
+    This only *finds*. What is done about it is `health.async_health_check`'s business: a
+    **hard** finding (an entity or attribute that is gone, a template or fetch that fails, a
+    routine target that no longer resolves) is what breaks an answer, and it queues a
+    repair; one that merely reads badly is reported and left to the audit.
     """
     from .intents import _check_template  # noqa: PLC0415 - intents imports this module
+    from .routines import step_problems  # noqa: PLC0415 - routines imports this module
 
     drift: list[dict[str, Any]] = []
     for spec in entry.runtime_data.intents:
+        if only is not None and spec.name not in only:
+            continue
+        if getattr(spec, "steps", None):
+            if problems := step_problems(hass, spec):
+                drift.append(
+                    {"intent": spec.name, "file": spec.file, "problems": problems, "hard": True}
+                )
+            continue
         source = spec.response or spec.template
         declared = getattr(spec, "slots", None)
         sample = slot_sample(declared)
         problems: list[str] = []
+        hard = False
+        extra: dict[str, Any] = {}
+        if getattr(spec, "fetch", None):
+            try:
+                extra = await async_prefetch(hass, spec.fetch)
+            except FetchError as err:
+                problems.append(f"its fetch fails: {err}")
+                hard = True
         try:
-            _check_template(hass, source, set(declared or {}), sample)
+            _check_template(hass, source, set(declared or {}), sample, extra)
         except Exception as err:  # noqa: BLE001 - any refusal is a finding
             problems.append(str(err))
+            hard = True
         # An attribute that is not there renders empty instead of failing, which is how a
         # reply that used to be detailed quietly became current conditions only.
-        problems.extend(missing_attributes(hass, source))
-        for who, why in reply_problems_for(hass, source, sample).items():
+        if absent := missing_attributes(hass, source):
+            problems.extend(absent)
+            hard = True
+        for who, why in reply_problems_for(hass, source, sample, extra).items():
             problems.append(f"reads badly for {who}: {', '.join(why)}")
         if problems:
-            drift.append({"intent": spec.name, "file": spec.file, "problems": problems})
-    if drift:
+            drift.append(
+                {"intent": spec.name, "file": spec.file, "problems": problems, "hard": hard}
+            )
+    if drift and only is None:
         _LOGGER.critical(
             "Irabelle Home Learning: %d installed intent(s) no longer pass their own checks: %s",
             len(drift),
@@ -2314,6 +2411,11 @@ async def async_review_learning(
     spec = next((item for item in entry.runtime_data.intents if item.name == intent), None)
     if spec is None:
         return None
+    if getattr(spec, "steps", None):
+        # A routine's reply is fixed text after fixed actions copied from a turn that ran
+        # them; there is no template to review. Its targets are checked by drift instead.
+        return {"review": "ok", "intent": intent, "routine": True}
+    await async_prefetch_spec(hass, spec)
 
     # Cheap screen first: six snap judgements for about a hundredth of a cent. A
     # learning that passes it never reaches the text model, which is what makes it
@@ -2372,6 +2474,17 @@ async def async_review_learning(
         f"- {entity_id}: {state}"
         for entity_id, state in _screen_entities(hass, seen).items()
     )
+    if getattr(spec, "fetch", None):
+        # The variables a fetch defines are real data, not mistakes, and the reviewer must
+        # keep reading them: a rewrite that drops the fetch's variable answers nothing.
+        reads += (
+            "\n\nTHE TEMPLATE ALSO READS THESE RESPONSES, fetched before it renders (keep "
+            "using them; they are not undefined):\n"
+            + "\n".join(
+                f"- {name} = {shape_of(value, 700)}"
+                for name, value in cached_variables(spec.fetch).items()
+            )
+        )
     absent = missing_attributes(hass, seen)
     if absent:
         reads += (
@@ -2671,6 +2784,15 @@ async def _consider_turn(
             answer=(turn.answer or "")[:1000],
         ),
     )
+    # Several actions and nothing else is a routine, and it is decided here, before the
+    # ignored-row gate below: a routine is counted on every sighting (it is only learned once
+    # the *same* steps come back), and the count costs nothing - no model is involved.
+    if turn.calls:
+        from .routines import async_consider_routine  # noqa: PLC0415 - routines imports this
+
+        routine = await async_consider_routine(hass, entry, row, utterance, turn.calls)
+        if routine is not None:
+            return routine
     # An ignored row is not closed for ever. A judge can be wrong - twice today it was,
     # and one of those phrases was then said eleven times while nothing changed, because
     # the only thing that could have changed its mind refused to look again. Every

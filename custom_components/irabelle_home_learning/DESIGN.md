@@ -463,6 +463,53 @@ house on a timer is worse than one that names what is wrong.
 | **Repeats** | when a phrase the house already answers locally arrives at the agent anyway | counts it against that intent, and from the second time asks the reviewer to look. That is the only negative signal a person gives without being asked for one. |
 | **Audit** | every few hours, one intent at a time, rotating | screens it again and logs anything that no longer passes. `irabelle_home_learning.audit` does one now. |
 
+### What it does about it (1.1.0, `health.py`)
+
+"Report, don't repair" left three weather answers broken for nine days after the weather
+integration moved its forecast behind `weather.get_forecasts`: drift logged them at CRITICAL
+twice and every request for the forecast was answered "An unexpected error occurred". So since
+1.1.0 a **hard** finding acts (a soft one, "reads badly", still only reports):
+
+* **At answer time** the handler checks what it rendered (`intents.answer_problem`). A failure
+  is recorded (`LearnerData.health[name]`), raises a Repairs issue, and the request is answered
+  by the agent's delegate (`conversation.async_converse`, guarded by a contextvar so the
+  delegate's own call to the learned tool cannot loop). The delegate's answer is kept as the
+  *reference* for the repair. A call from a model's tool use gets the error instead: it answers
+  the request itself.
+* **A repair** (`async_repair`) is one processing-model request with the evidence: the error,
+  every entity it reads and its state, `replacement_for` (the registry's `deleted_entities` with
+  the same config entry or platform), the response-only actions over those entities with a
+  sample of what each returns, and the reference answer. The answer is checked like a new
+  learning (render for every slot value, `answer_problem`, the screen) and installed only if
+  it passes; three attempts, each told why the last one failed. Rate limited: once per intent
+  per 12 hours, six per hour overall.
+* **Retirement** needs a repair that did not fix it *and* three failures after it, or three days
+  broken. The file is moved (not deleted) to `irabelle_home_learning/retired/` in the config directory, the
+  observations reopen so the requests are learned again, and after 30 days the file is purged.
+* **The hourly health check** runs drift over everything (`async_check_installed(only=…)`
+  marks each finding `hard`) and queues repairs. At startup it only finds; the first repairs
+  wait three minutes, until the tool APIs are registered.
+
+### Fetch (`actions.py`)
+
+A learned answer may call up to four **response-only** actions before rendering
+(`fetch:` beside `default:` in the sentence file; hassil ignores the extra key). Only
+`SupportsResponse.ONLY` actions qualify, since an answer must never change the house; the fetch
+is fixed (no templates), its variables cannot shadow a slot or speaker variable, and responses
+are cached for 60 s so the checks that render an answer several times do not call the action
+several times. The exported `intent_script` stub runs the same actions and binds them back from
+`action_response`, so the answer survives removing the integration.
+
+### Routines (`routines.py`)
+
+A turn whose tool calls are only built-in actions (plus `GetLiveContext`) is a routine
+candidate instead of an ignored compound request. The observer now keeps every call with its
+result (`Turn.calls`), because a routine must prove each step worked. The steps are reduced to
+an order-free signature, counted on the observation, and learned once the same signature has
+been seen twice: the agent did the same things for the same words twice. Running one never
+falls back to the agent, because that would act twice. A step that matches nothing any more is
+a health failure; a device that is offline tonight is only said in the reply.
+
 Deferring drift to the end of startup is not a detail: run during setup, entities from
 integrations that load later are not in `hass.states` yet, so every template that reads one looks
 like it reads something that does not exist and the check reports a working house as broken.
@@ -684,8 +731,10 @@ only the `who am i` reply fell back — which is the one thing that is supposed 
 
 ## Known gaps
 
-1. **Learned templates read live state**, so they go stale if an entity is renamed or removed:
-   drift reports it, nothing repairs it.
+1. **Learned templates read live state**, so they go stale if an entity is renamed or removed.
+   A broken answer is caught when it fails or at the hourly check, then answered by the agent,
+   repaired or retired. An answer that still renders but now reads the *wrong* entity passes
+   every mechanical check; only the audit can catch it.
 2. **No review queue** — a proposal is installed as soon as it validates. Observations are the
    audit trail; `review`, `forget` and `reconsider` are the undo.
 3. **A deletion gets one replacement attempt**, not a guarantee: if the generaliser cannot do

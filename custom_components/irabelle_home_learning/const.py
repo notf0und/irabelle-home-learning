@@ -6,7 +6,7 @@ from typing import Final
 
 DOMAIN: Final = "irabelle_home_learning"
 NAME: Final = "Irabelle Home Learning"
-VERSION: Final = "1.0.0"
+VERSION: Final = "1.1.0"
 
 # Where learned sentences are written. `custom_sentences/<language>/` is read by
 # Home Assistant's conversation integration and refreshed by `conversation.reload`.
@@ -140,8 +140,6 @@ SPEAKER_VARIABLES: Final[frozenset[str]] = frozenset(
     }
 )
 
-#: A learned intent template is rendered on every request; keep it readable.
-MAX_TEMPLATE_CHARS: Final = 4000
 INTENT_NAME_RE: Final = r"^[A-Za-z][A-Za-z0-9_]{2,60}$"
 
 STORAGE_VERSION: Final = 1

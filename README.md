@@ -116,6 +116,9 @@ call them with `return_response`.
 | `combine` | fold the phrasings of an intent into one template per wording (`what's the weather [like] (today | tomorrow)`): the judge decides whether two ways of asking are the same, the matcher confirms both are still matched. Dry run unless `apply: true` |
 | `export` | write `intent_script` stubs for every learned intent, so they keep answering after the integration is removed (writes to the `export_path` option; see [DESIGN.md](custom_components/irabelle_home_learning/DESIGN.md#removing-the-integration)) |
 | `validate` | re-run the safety pass (parse, quarantine anything broken, reload) |
+| `health` | check every learned answer now, queue repairs for the broken ones, and report each one's health and what is retired |
+| `repair` | have the processing model fix one learned answer now; `apply: false` shows the fix without installing it |
+| `retire` / `restore_retired` | take a learned answer out of service by hand, or bring a retired one back (kept 30 days) |
 | `tools` | diagnostics: which teaching tools a given platform can see |
 
 `review` reporting rather than acting is deliberate: asking the house to look at itself must not
@@ -132,6 +135,7 @@ All sit on one device, so the integration page shows what it is doing without a 
 | `sensor.irabelle_home_learning_heard_once` | phrases heard once in the last seven days, not yet decided — not a queue: after the window they are history |
 | `sensor.irabelle_home_learning_judge_calls_today` | how many questions the judge has been asked today, with tokens and the last audit |
 | `sensor.irabelle_home_learning_judge_cost_today` | what that has cost, estimated |
+| `sensor.irabelle_home_learning_broken_answers` | how many learned answers are broken right now (0 is healthy), with each one's error and what is retired |
 | `conversation.irabelle_home_learning` | the agent itself; its state is the time of the last turn it handled |
 
 **Download diagnostics** returns everything at once: the exact templates and replies, every
@@ -230,10 +234,63 @@ Every test creates the entities it needs in its own registries and a throwaway c
 so the suite never reads your house and never has to clean up after itself. What each file pins
 down — and the two things it deliberately does not — is in [DESIGN.md](custom_components/irabelle_home_learning/DESIGN.md#tests).
 
+## When an answer stops working (1.1.0)
+
+Learned answers read the house as it was when they were learned. When an integration changes
+under them, this is what happens instead of "An unexpected error occurred":
+
+1. **Every answer is checked before it is said.** An empty reply, a literal `None`, an entity
+   that no longer exists or an attribute it no longer has counts as a failure.
+2. **A failure is never spoken.** The request goes to the agent's delegate model, and its
+   answer is said (and kept as the reference answer for the repair). A failure is recorded
+   per intent and shown in **Settings → Repairs** and on the *Broken answers* sensor.
+3. **The first failure starts a repair.** So does the hourly check (drift used to only log).
+   The processing model gets the error, the entities' current states, the likely
+   replacements of deleted entities, the actions that return data and the reference answer.
+   The fix is installed only if it renders cleanly for every slot value and screens no worse
+   than the old one. At most one repair per intent every 12 hours.
+4. **What cannot be repaired is retired**: after a failed repair plus three more failures, or
+   three days broken. Its file moves to `irabelle_home_learning/retired/` in the config directory, the requests
+   go back to the agent and can be learned again. Retired files are deleted after 30 days;
+   `restore_retired` brings one back.
+
+### Answers that fetch data
+
+Some data is in no entity's attributes: since the weather integrations moved forecasts to
+`weather.get_forecasts`, a forecast is only available through an action. A learned answer can
+**fetch** response-only actions (`SupportsResponse.ONLY`: forecasts, calendar events, to-do
+items) before it renders; each response is a template variable:
+
+```yaml
+responses:
+  intents:
+    WeatherTomorrow:
+      default: "Tomorrow: {{ daily['weather.home'].forecast[1].condition }}."
+      fetch:
+        - action: weather.get_forecasts
+          target: {entity_id: weather.home}
+          data: {type: daily}
+          as: daily
+```
+
+An action that can change anything is refused, as is a template inside the fetch.
+
+### Learned routines
+
+"Turn on the aircon, the office light and the living room TV" can be learned too. The steps
+are copied from the delegate's own successful tool calls, never written by a model. Each step
+must be a built-in action (`HassTurnOn`, `HassTurnOff`, `HassLightSet`,
+`HassClimateSetTemperature`, …) whose result says it worked, each target must be named in the
+words, and the same set of steps must be seen twice. Locks, alarms and garage, gate or door
+covers are never in a routine, and a sentence that also asks something ("…and what time is it")
+is not one. When a step fails the others still run, and the reply says which one did not.
+
 ## Limits worth knowing
 
-* **Learned templates read live state**, so they go stale if an entity is renamed or removed.
-  Drift reports it; nothing repairs it.
+* **Learned templates read live state**, so they go stale when an entity is renamed or removed.
+  A failing answer is now answered by the agent instead, repaired, and retired if it stays
+  broken; a template that still renders but reads the *wrong* entity is only caught by the
+  audit.
 * **No review queue** — a proposal is installed as soon as it validates. Observations are the
   audit trail; `review`, `forget` and `reconsider` are the undo.
 * **The classification model is never on the local answer path**; a deployment

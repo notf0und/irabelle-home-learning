@@ -128,6 +128,12 @@ class LearnedIntent:
     slots: dict[str, Any] | None = None
     learned_at: str = field(default_factory=lambda: dt.datetime.now().isoformat(timespec="seconds"))
     file: str = ""
+    #: Response-only actions run before the reply is rendered, each response a template
+    #: variable (`actions.py`). Written into the sentence file beside the reply.
+    fetch: list[dict[str, Any]] | None = None
+    #: A *routine*: built-in intents run in order, learned from a turn that demonstrably ran
+    #: them (`routines.py`). An intent with steps acts; its reply is what it says after.
+    steps: list[dict[str, Any]] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -140,6 +146,8 @@ class LearnedIntent:
             "slots": self.slots,
             "learned_at": self.learned_at,
             "file": self.file,
+            "fetch": self.fetch,
+            "steps": self.steps,
         }
 
 
@@ -173,6 +181,10 @@ class Observation:
     judgement: dict[str, Any] | None = None
     first_seen: str = field(default_factory=lambda: dt.datetime.now().isoformat(timespec="seconds"))
     last_seen: str = field(default_factory=lambda: dt.datetime.now().isoformat(timespec="seconds"))
+    #: How often each set of actions was seen run for these words, keyed by the routine's
+    #: signature (`routines.signature`). A routine is learned only when the *same* set came
+    #: back again - one sighting of three lights is not evidence of what the words mean.
+    routines: dict[str, int] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -191,6 +203,7 @@ class Observation:
             "judgement": self.judgement,
             "first_seen": self.first_seen,
             "last_seen": self.last_seen,
+            "routines": self.routines,
         }
 
 
@@ -225,6 +238,13 @@ class LearnerData:
     #: phrases answers "how many"; this answers "what, and when", and being an entity state
     #: is what puts it in the Activity log rather than in an attribute nobody opens.
     last_learned: dict[str, Any] = field(default_factory=dict)
+    #: How each learned intent is doing when it is actually asked (`health.py`): failures,
+    #: the last error, the agent's answer to a failed turn, repairs tried. Persisted - a
+    #: failure count that resets on restart would never reach the retirement threshold.
+    health: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: Intents taken out of service because they kept failing, by name: where the file went
+    #: and why. Kept so `restore_retired` can bring one back and the purge can find it.
+    retired: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def language_of(entry: ConfigEntry) -> str:
@@ -705,7 +725,8 @@ def adopt_disarmed(hass: HomeAssistant, language: str) -> list[LearnedIntent]:
             if not isinstance(reply, str) or not reply.strip():
                 continue
             reply = visible_reply(reply)
-            template = (responses.get(name) or {}).get("template") or reply
+            body_reply = responses.get(name) or {}
+            template = body_reply.get("template") or reply
             adopted.append(
                 LearnedIntent(
                     name=str(name),
@@ -715,6 +736,8 @@ def adopt_disarmed(hass: HomeAssistant, language: str) -> list[LearnedIntent]:
                     note="adopted from its own sentence file",
                     source="file",
                     file=f"{SENTENCES_DIR}/{language}/{path.name[: -len(DISARMED_SUFFIX)]}",
+                    fetch=_list_of_dicts(body_reply.get("fetch")),
+                    steps=_list_of_dicts(body_reply.get("steps")),
                 )
             )
     return adopted
@@ -991,6 +1014,43 @@ def file_responses(hass: HomeAssistant, language: str) -> dict[str, str]:
             reply = (body or {}).get("default")
             if isinstance(reply, str) and reply.strip():
                 found[str(name)] = visible_reply(reply)
+    return found
+
+
+def _list_of_dicts(value: Any) -> list[dict[str, Any]] | None:
+    """A `fetch` or `steps` list as read from a file, or None when it is not one."""
+    if not isinstance(value, list):
+        return None
+    items = [dict(item) for item in value if isinstance(item, dict)]
+    return items or None
+
+
+def file_extras(hass: HomeAssistant, language: str) -> dict[str, dict[str, Any]]:
+    """The `fetch` and `steps` lists written beside each reply, by intent name.
+
+    Home Assistant only ever asks `responses:` for the key it renders, so these sit next to
+    `default` untouched, and the file stays the whole intent: what it says, what it reads
+    before saying it, and - for a routine - what it does.
+    """
+    found: dict[str, dict[str, Any]] = {}
+    root = sentences_root(hass, language)
+    if not root.is_dir():
+        return found
+    for path in sorted(root.glob(f"{FILE_PREFIX}*.yaml")):
+        try:
+            data = _load(path)
+        except LearnerError:
+            continue
+        for name, body in ((data.get("responses") or {}).get("intents") or {}).items():
+            if not isinstance(body, dict):
+                continue
+            extra = {
+                key: items
+                for key in ("fetch", "steps")
+                if (items := _list_of_dicts(body.get(key)))
+            }
+            if extra:
+                found[str(name)] = extra
     return found
 
 
@@ -1285,6 +1345,8 @@ async def async_save(hass: HomeAssistant, entry: ConfigEntry) -> None:
             "repeats": data.repeats,
             "spend": data.spend,
             "last_learned": data.last_learned,
+            "health": data.health,
+            "retired": data.retired,
         }
     )
 
@@ -1313,7 +1375,12 @@ async def async_load(hass: HomeAssistant, entry: ConfigEntry) -> LearnerData:
     # This is what makes the folder - not the storage file - the thing that survives.
     replies = await async_run(hass, file_responses, hass, language_of(entry))
     templates = await async_run(hass, file_templates, hass, language_of(entry))
+    extras = await async_run(hass, file_extras, hass, language_of(entry))
     for spec in intents:
+        # The file is authoritative for these too: a fetch edited by hand is the one that runs.
+        if spec.name in extras:
+            spec.fetch = extras[spec.name].get("fetch") or None
+            spec.steps = extras[spec.name].get("steps") or None
         if reply := replies.get(spec.name):
             # The reply IS the template unless the file says otherwise. A learned intent's
             # answer is a Jinja text, so an older store row holding a different one is a
@@ -1334,6 +1401,16 @@ async def async_load(hass: HomeAssistant, entry: ConfigEntry) -> LearnerData:
         repeats=dict(stored.get("repeats") or {}),
         spend=dict(stored.get("spend") or {}),
         last_learned=dict(stored.get("last_learned") or {}),
+        health={
+            str(name): dict(value)
+            for name, value in (stored.get("health") or {}).items()
+            if isinstance(value, dict)
+        },
+        retired={
+            str(name): dict(value)
+            for name, value in (stored.get("retired") or {}).items()
+            if isinstance(value, dict)
+        },
     )
 
 

@@ -14,6 +14,7 @@ pipeline.
 
 from __future__ import annotations
 
+import datetime as dt
 import logging
 from typing import Any
 
@@ -30,7 +31,7 @@ from homeassistant.helpers.dispatcher import (
     async_dispatcher_connect,
     async_dispatcher_send,
 )
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.typing import ConfigType
 
 from .autolearn import (
@@ -44,6 +45,12 @@ from .autolearn import (
     async_route_learning,
 )
 from .combine import async_combine
+from .health import (
+    async_health_check,
+    async_repair,
+    async_restore_retired,
+    async_retire,
+)
 from .agents import SUBENTRY_AGENT
 from .const import AGENT_KEYS, CONF_ALLOWED_PLATFORMS, DOMAIN, SIGNAL_UPDATED
 from .conversation import delegate_agent
@@ -91,6 +98,11 @@ from .learner import (
 _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS: list[str] = ["conversation", "sensor"]
+
+#: How often every installed intent is checked and what is broken acted on (`health.py`).
+HEALTH_EVERY = dt.timedelta(hours=1)
+#: How long after a restart the first repairs may run.
+REPAIR_AFTER_START = 180
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 LEARN_SCHEMA = vol.Schema(
@@ -115,6 +127,8 @@ LEARN_INTENT_SCHEMA = vol.Schema(
         # "monday", ...]}: one intent that answers any weekday, instead of one intent per
         # weekday. Usable from the service so the behaviour can be proved without a model.
         vol.Optional("slots"): dict,
+        # Response-only actions to call before rendering (`actions.py`).
+        vol.Optional("fetch"): vol.Any(list, dict, str),
     }
 )
 FORGET_INTENT_SCHEMA = vol.Schema({vol.Required("name"): cv.string})
@@ -231,9 +245,56 @@ def _async_register_services(hass: HomeAssistant) -> None:
             source="service",
             response=call.data.get("response"),
             slots=call.data.get("slots"),
+            fetch=call.data.get("fetch"),
         )
         async_dispatcher_send(hass, SIGNAL_UPDATED)
         return result
+
+    async def _health(call: ServiceCall) -> dict[str, Any]:
+        """Check every learned answer now and report how each one is doing.
+
+        Queues a repair for what is broken (unless `repair: false`), exactly as the hourly
+        check does; the report is the health record of every intent plus what is retired.
+        """
+        entry = _first_entry(hass)
+        if entry is None:
+            raise LearnerError("the Irabelle Home Learning integration is not set up")
+        report = await async_health_check(hass, entry, repair=call.data.get("repair", True))
+        data: LearnerData = entry.runtime_data
+        return {**report, "health": data.health, "retired": data.retired}
+
+    async def _repair(call: ServiceCall) -> dict[str, Any]:
+        """Repair one learned intent now, whatever the rate limits say.
+
+        `apply: false` shows the fix without installing it.
+        """
+        entry = _first_entry(hass)
+        if entry is None:
+            raise LearnerError("the Irabelle Home Learning integration is not set up")
+        return await async_repair(
+            hass,
+            entry,
+            call.data["intent"],
+            reason=call.data.get("reason", ""),
+            force=True,
+            apply=call.data.get("apply", True),
+        )
+
+    async def _retire(call: ServiceCall) -> dict[str, Any]:
+        """Take a learned intent out of service by hand; it can be restored for 30 days."""
+        entry = _first_entry(hass)
+        if entry is None:
+            raise LearnerError("the Irabelle Home Learning integration is not set up")
+        return await async_retire(
+            hass, entry, call.data["intent"], call.data.get("reason") or "retired by hand"
+        )
+
+    async def _restore_retired(call: ServiceCall) -> dict[str, Any]:
+        """Put a retired intent back in service."""
+        entry = _first_entry(hass)
+        if entry is None:
+            raise LearnerError("the Irabelle Home Learning integration is not set up")
+        return await async_restore_retired(hass, entry, call.data["intent"])
 
     async def _consolidate(call: ServiceCall) -> dict[str, Any]:
         """Move every intent's sentences and reply into one file, its own."""
@@ -707,6 +768,42 @@ def _async_register_services(hass: HomeAssistant) -> None:
         schema=vol.Schema({vol.Optional("utterance"): cv.string}),
         supports_response=True,
     )
+    hass.services.async_register(
+        DOMAIN,
+        "health",
+        _health,
+        schema=vol.Schema({vol.Optional("repair", default=True): cv.boolean}),
+        supports_response=True,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        "repair",
+        _repair,
+        schema=vol.Schema(
+            {
+                vol.Required("intent"): cv.string,
+                vol.Optional("reason"): cv.string,
+                vol.Optional("apply", default=True): cv.boolean,
+            }
+        ),
+        supports_response=True,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        "retire",
+        _retire,
+        schema=vol.Schema(
+            {vol.Required("intent"): cv.string, vol.Optional("reason"): cv.string}
+        ),
+        supports_response=True,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        "restore_retired",
+        _restore_retired,
+        schema=vol.Schema({vol.Required("intent"): cv.string}),
+        supports_response=True,
+    )
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
@@ -798,11 +895,29 @@ async def _async_setup_entry(hass: HomeAssistant, entry: HomeLearningConfigEntry
 
     # And re-judge one of them every few hours, for the vocabulary drift that mechanical
     # checks cannot see. Screening only: nothing here edits the house on a timer.
+    async def _audit_tick(_now: Any) -> None:
+        await async_audit_one(hass, entry)
+
+    async def _health_tick(_now: Any) -> None:
+        await async_health_check(hass, entry)
+
     entry.async_on_unload(
         async_track_time_interval(
             hass,
-            lambda _now: hass.async_create_task(async_audit_one(hass, entry)),
+            # A coroutine function, not a lambda: Home Assistant runs a plain function in an
+            # executor thread, where creating a task raises and the timer silently does nothing.
+            _audit_tick,
             AUDIT_EVERY,
+        )
+    )
+    # Every hour, the mechanical checks over everything installed - and this one *acts*:
+    # what is broken gets a repair, what stays broken is retired (`health.py`). Drift used to
+    # only log, and three weather answers stayed broken for nine days that way.
+    entry.async_on_unload(
+        async_track_time_interval(
+            hass,
+            _health_tick,
+            HEALTH_EVERY,
         )
     )
 
@@ -836,10 +951,17 @@ async def _async_setup_entry(hass: HomeAssistant, entry: HomeLearningConfigEntry
                 set(await async_intent_names(hass)),
             )
             data.orphans = await async_prune_orphans(hass, entry)
-            data.drift = await async_check_installed(hass, entry)
-            # One save, so the spend and drift readings are in the store and visible
-            # before the first learning of the day.
-            await async_save(hass, entry)
+            # Find what is broken now, raise the issues, but repair nothing yet: a model call
+            # in the first minute after a restart meets tool APIs that are still registering.
+            # The repairs run a few minutes later, once the house has settled.
+            await async_health_check(hass, entry, repair=False)
+            entry.async_on_unload(
+                async_call_later(
+                    hass,
+                    REPAIR_AFTER_START,
+                    _health_tick,
+                )
+            )
         except Exception:  # noqa: BLE001 - a listener that dies silently helps nobody
             _LOGGER.critical("Irabelle Home Learning could not run its startup checks", exc_info=True)
             return

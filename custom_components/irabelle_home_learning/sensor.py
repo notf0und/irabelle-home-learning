@@ -36,6 +36,7 @@ async def async_setup_entry(
             HeardOnceSensor(entry),
             JudgeCallsSensor(entry),
             JudgeCostSensor(entry),
+            BrokenAnswersSensor(entry),
         ]
     )
 
@@ -91,6 +92,7 @@ class LearnedPhrasesSensor(HomeLearningSensor):
             "quarantined",
             "last_result",
             "stats",
+            "health",
         }
     )
 
@@ -132,6 +134,8 @@ class LearnedPhrasesSensor(HomeLearningSensor):
                 "orphans": data.orphans,
                 "consolidated": data.consolidated,
             },
+            # How each learned answer does when it is actually asked (`health.py`).
+            "health": data.health,
         }
 
 
@@ -292,4 +296,49 @@ class JudgeCostSensor(HomeLearningSensor):
             "learned_today": spend.get("learned_today"),
             "ignored_today": spend.get("ignored_today"),
             "still_new": spend.get("still_new"),
+        }
+
+
+class BrokenAnswersSensor(HomeLearningSensor):
+    """How many learned answers are broken right now - zero is the healthy state.
+
+    A broken answer is never spoken (the agent answers instead), so nothing a person hears
+    says that one is broken. This is the number that does, and it is what an automation or a
+    dashboard watches; the Repairs panel names each one.
+    """
+
+    _attr_name = "Broken answers"
+    _attr_icon = "mdi:bandage"
+    _unrecorded_attributes = frozenset({"broken", "retired"})
+
+    def __init__(self, entry: ConfigEntry) -> None:
+        super().__init__(entry, "broken_answers")
+
+    @property
+    def native_value(self) -> int:
+        installed = {spec.name for spec in self._data.intents}
+        return sum(
+            1
+            for name, health in self._data.health.items()
+            if name in installed and health.get("broken_since")
+        )
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        installed = {spec.name for spec in self._data.intents}
+        return {
+            "broken": {
+                name: {
+                    "since": health.get("broken_since"),
+                    "error": health.get("last_error") or (health.get("drift") or [None])[0],
+                    "failures": health.get("failures", 0),
+                    "repair": (health.get("repair") or {}).get("outcome"),
+                }
+                for name, health in self._data.health.items()
+                if name in installed and health.get("broken_since")
+            },
+            "retired": {
+                name: {"at": item.get("at"), "reason": item.get("reason")}
+                for name, item in self._data.retired.items()
+            },
         }

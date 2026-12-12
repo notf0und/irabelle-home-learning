@@ -37,6 +37,12 @@ from homeassistant.helpers.llm import (
 )
 from homeassistant.util.json import JsonObjectType
 
+from .actions import (
+    async_answering_actions,
+    async_prefetch_spec,
+    cached_variables,
+    shape_of,
+)
 from .autolearn import async_change_response, async_review_learning
 from .fileio import async_run
 from .const import DOMAIN
@@ -95,7 +101,15 @@ The tools:
 - irabelle_home_learning__ListEntities - the entity ids that really exist. Call it whenever a template
   is involved, and copy an id exactly as listed
 - irabelle_home_learning__ListIntents - what exists, and what a phrase may bind to
+- irabelle_home_learning__ListActions - actions that only return data (a forecast, calendar
+  events, a to-do list); a new intent can `fetch` them before its template renders
 - irabelle_home_learning__ForgetUtterance / irabelle_home_learning__ForgetIntent - undo
+
+When the answer needs data that is in no entity's state or attributes - a weather forecast,
+calendar events, a to-do list - call irabelle_home_learning__ListActions and pass `fetch` to
+LearnIntent: [{"action": "weather.get_forecasts", "target": {"entity_id": "weather.home"},
+"data": {"type": "daily"}, "as": "daily"}]. The response is a template variable keyed by
+entity id: `daily['weather.home'].forecast[1]` is tomorrow.
 
 **Never write an entity id from memory.** Before you write or change a template, call
 irabelle_home_learning__ListEntities with the words from the request and use an `entity_id` from what
@@ -371,6 +385,10 @@ class LearnIntentTool(Tool):
             vol.Optional("note"): cv.string,
             vol.Optional("response"): cv.string,
             vol.Optional("slots"): dict,
+            # Response-only actions to call before rendering, e.g. a forecast:
+            # [{"action": "weather.get_forecasts", "target": {"entity_id": "weather.home"},
+            #   "data": {"type": "daily"}, "as": "daily"}]
+            vol.Optional("fetch"): vol.Any(list, dict, str),
         }
     )
 
@@ -392,6 +410,7 @@ class LearnIntentTool(Tool):
                 source=_source(llm_context),
                 response=tool_input.tool_args.get("response"),
                 slots=tool_input.tool_args.get("slots"),
+                fetch=tool_input.tool_args.get("fetch"),
             )
         except LearnerError as err:
             return {"success": False, "error": str(err)}
@@ -436,6 +455,8 @@ class GetIntentTool(Tool):
             }
         source = spec.response or spec.template
         sample = slot_sample(spec.slots)
+        fetch_failed = await async_prefetch_spec(hass, spec)
+        fetched = cached_variables(spec.fetch)
         return {
             "success": True,
             "result": {
@@ -443,7 +464,11 @@ class GetIntentTool(Tool):
                 "template": spec.template,
                 "response_in_the_sentence_file": spec.response,
                 "the_reply_to_edit": source,
-                "says_right_now": _render(hass, source, sample)[:600],
+                "says_right_now": _render(hass, source, sample, fetched)[:600],
+                "fetch": spec.fetch,
+                "fetched": {name: shape_of(value, 900) for name, value in fetched.items()},
+                "fetch_error": fetch_failed,
+                "steps": spec.steps,
                 "slots": spec.slots,
                 "phrasings": (
                     await async_run(hass, learned_phrases, hass, language_of(entries[0]))
@@ -459,6 +484,35 @@ class GetIntentTool(Tool):
                 ),
             },
         }
+
+
+class ListActionsTool(Tool):
+    """The actions that only return data, which a learned answer may fetch."""
+
+    name = "irabelle_home_learning__ListActions"
+    description = (
+        "List the actions in this house that ONLY return data - a weather forecast "
+        "(weather.get_forecasts), calendar events, a to-do list - with their fields and the "
+        "entities they can target. A learned intent may call these before its template "
+        "renders (LearnIntent's `fetch`), which is how an answer reads data that is in no "
+        "entity's attributes. Pass entity ids or words in `search` to narrow it down."
+    )
+    parameters = vol.Schema({vol.Optional("search"): cv.string})
+
+    async def async_call(
+        self, hass: HomeAssistant, tool_input: ToolInput, llm_context: LLMContext
+    ) -> JsonObjectType:
+        search = str(tool_input.tool_args.get("search") or "").lower().split()
+        entities = {
+            state.entity_id
+            for state in hass.states.async_all()
+            if not search
+            or any(word in state.entity_id or word in (state.name or "").lower() for word in search)
+        }
+        actions = await async_answering_actions(hass, entities if search else None, limit=40)
+        if search:
+            actions = [item for item in actions if item.get("targets")] or actions
+        return {"success": True, "result": {"actions": actions}}
 
 
 class SetResponseTool(Tool):
@@ -592,6 +646,7 @@ def async_get_tools(
                 GetIntentTool(),
                 ListEntitiesTool(),
                 ListIntentsTool(),
+                ListActionsTool(),
                 ForgetUtteranceTool(),
                 ForgetIntentTool(),
             ]

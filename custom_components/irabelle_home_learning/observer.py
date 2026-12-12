@@ -57,6 +57,11 @@ class Turn:
     intent: dict[str, Any] | None = None
     #: The things the answer acted on, as the response reported them.
     targets: list[str] = field(default_factory=list)
+    #: Every tool call in order, each with what its result said: ``{"name", "args", "ok",
+    #: "success": [entity ids], "failed": [entity ids]}``. `tool_calls` keeps one entry per
+    #: tool name (what everything else reads); a routine needs all three HassTurnOn calls of
+    #: "turn on the aircon, the office light and the TV", and proof that each one worked.
+    calls: list[dict[str, Any]] = field(default_factory=list)
     observed_at: str = field(
         default_factory=lambda: dt.datetime.now().isoformat(timespec="seconds")
     )
@@ -119,6 +124,7 @@ def turn_from_result(
 
     content = getattr(chat_log, "content", None) or []
     start = _last_user_index(content)
+    by_id: dict[str, dict[str, Any]] = {}
     for item in content[(start + 1) if start is not None else 0 :]:
         role = getattr(item, "role", None)
         if role not in ("assistant", "tool_result"):
@@ -130,6 +136,17 @@ def turn_from_result(
         if role == "assistant":
             for call in getattr(item, "tool_calls", None) or []:
                 name = getattr(call, "tool_name", "") or ""
+                if name:
+                    entry = {
+                        "name": name,
+                        "args": dict(getattr(call, "tool_args", None) or {}),
+                        "ok": None,
+                        "success": [],
+                        "failed": [],
+                    }
+                    turn.calls.append(entry)
+                    if call_id := getattr(call, "id", None):
+                        by_id[str(call_id)] = entry
                 if name and name not in turn.tool_names:
                     turn.tool_calls.append(
                         {
@@ -146,6 +163,9 @@ def turn_from_result(
             # for them, so record the call here too - without arguments.
             if name and name not in turn.tool_names:
                 turn.tool_calls.append({"name": name, "args": {}})
+            call_entry = by_id.get(str(getattr(item, "tool_call_id", "") or ""))
+            if call_entry is not None:
+                _read_result(call_entry, getattr(item, "tool_result", None))
 
     for target in getattr(response, "success_results", None) or []:
         label = getattr(target, "name", None) or getattr(target, "id", None)
@@ -153,6 +173,36 @@ def turn_from_result(
             turn.targets.append(str(label))
 
     return turn
+
+
+def _read_result(call: dict[str, Any], result: Any) -> None:
+    """What a tool result says about whether its call worked, and on what.
+
+    An intent tool returns the intent response as a dict: `response_type` is `error` when it
+    failed outright, and `data.success` / `data.failed` name the entities it acted on. Any
+    other tool says `error` when it raised. Anything unreadable stays `ok: None`, which a
+    routine treats as unproven.
+    """
+    if not isinstance(result, dict):
+        return
+    if result.get("error"):
+        call["ok"] = False
+        return
+    data = result.get("data") if isinstance(result.get("data"), dict) else {}
+
+    def ids(key: str) -> list[str]:
+        found: list[str] = []
+        for target in data.get(key) or []:
+            if isinstance(target, dict) and target.get("id"):
+                found.append(str(target["id"]))
+        return found
+
+    call["success"] = ids("success")
+    call["failed"] = ids("failed")
+    if result.get("response_type") == "error":
+        call["ok"] = False
+    elif "response_type" in result:
+        call["ok"] = not call["failed"]
 
 
 @callback

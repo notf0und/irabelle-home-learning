@@ -30,6 +30,7 @@ from homeassistant.components.homeassistant import exposed_entities
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
 
 
 class StubConfigEntries:
@@ -64,6 +65,7 @@ async def world() -> Any:
         (dr, dr.DeviceRegistry(hass)),
         (er, er.EntityRegistry(hass)),
         (ar, ar.AreaRegistry(hass)),
+        (ir, ir.IssueRegistry(hass)),
     ):
         hass.data[module.DATA_REGISTRY] = registry
         await registry.async_load()

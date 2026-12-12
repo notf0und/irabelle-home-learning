@@ -128,10 +128,59 @@ def detect(hass: HomeAssistant, entry: ConfigEntry) -> Registration:
     return Registration("unsupported", None, bare, f"intent_script: {bare}")
 
 
+def stub_config(spec: LearnedIntent) -> dict[str, Any]:
+    """What `intent_script` needs to answer this intent with this component gone.
+
+    For most intents that is nothing - an empty action, and the reply comes from the
+    sentence file's `responses:` block. Two kinds need more, because the reply alone is not
+    the whole answer:
+
+    * an intent with a **fetch** runs the same response-only actions, ends the script with
+      their responses, and speaks its reply with them bound to the same names
+      (`intent_script` hands a script's response to the speech as `action_response`);
+    * a **routine** runs plain actions on the entities it acted on when it was learned, when
+      every step maps onto one (`routines.stub_actions`); otherwise it stays a stub that says
+      nothing, and its sentence steps aside on unload with the rest.
+    """
+    from .learner import visible_reply  # noqa: PLC0415
+
+    if getattr(spec, "steps", None):
+        from .routines import stub_actions  # noqa: PLC0415 - routines imports learner
+
+        if actions := stub_actions(spec):
+            return {"action": actions, "speech": {"text": visible_reply(spec.response or spec.template)}}
+        return {"action": []}
+    fetch = getattr(spec, "fetch", None) or []
+    if not fetch:
+        return {"action": []}
+    steps: list[dict[str, Any]] = []
+    for item in fetch:
+        step: dict[str, Any] = {"action": item["action"]}
+        if item.get("target"):
+            step["target"] = item["target"]
+        if item.get("data"):
+            step["data"] = item["data"]
+        step["response_variable"] = item["as"]
+        steps.append(step)
+    names = [str(item["as"]) for item in fetch]
+    steps.append({"variables": {"irabelle_fetched": {name: "{{ " + name + " }}" for name in names}}})
+    steps.append({"stop": "fetched", "response_variable": "irabelle_fetched"})
+    prelude = "".join(
+        "{% set " + name + " = action_response." + name + " %}" for name in names
+    )
+    reply = visible_reply(spec.response or spec.template)
+    return {"action": steps, "speech": {"text": prelude + reply}}
+
+
 def _entry_lines(spec: LearnedIntent, indent: str) -> str:
-    """One written entry: the intent name, a pointer to its file, and the empty handler."""
+    """One written entry: the intent name, a pointer to its file, and its handler."""
     note = f"  # {spec.file}" if spec.file else ""
-    return f"{indent}{spec.name}:{note}\n{indent}  action: []\n"
+    config = stub_config(spec)
+    if config == {"action": []}:
+        return f"{indent}{spec.name}:{note}\n{indent}  action: []\n"
+    body = yaml_util.dump(config)
+    lines = "".join(f"{indent}  {line}\n" if line.strip() else "\n" for line in body.splitlines())
+    return f"{indent}{spec.name}:{note}\n{lines}"
 
 
 def _header(include: str) -> str:
@@ -164,7 +213,7 @@ def _body(specs: list[LearnedIntent]) -> str:
         if re.match(INTENT_NAME_RE, spec.name or ""):
             body += _entry_lines(spec, "")
         else:
-            body += yaml_util.dump({spec.name: {"action": []}})
+            body += yaml_util.dump({spec.name: stub_config(spec)})
     # A file of nothing but comments loads as `None`, and the loader keeps only what is a dict,
     # so an empty registration says `{}` rather than reading as a mistake.
     return body or "{}\n"
@@ -343,7 +392,10 @@ def sync(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, Any]:
         for spec in sorted(specs, key=lambda item: item.name):
             if not re.match(INTENT_NAME_RE, spec.name or ""):
                 continue
-            text = f"# {spec.file}\naction: []\n"
+            config = stub_config(spec)
+            text = f"# {spec.file}\n" + (
+                "action: []\n" if config == {"action": []} else yaml_util.dump(config)
+            )
             changed |= _write_if_different(directory / f"{spec.name}.yaml", text)
             report["written"].append(spec.name)
         report["file"] = str(directory)

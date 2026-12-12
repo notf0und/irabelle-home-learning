@@ -48,6 +48,9 @@ learn_intent:
     note:
       selector:
         text: {}
+    fetch:
+      selector:
+        object: {}
 forget:
   fields:
     utterance:
@@ -175,3 +178,35 @@ fold:
     apply:
       selector:
         boolean: {}
+health:
+  fields:
+    repair:
+      selector:
+        boolean: {}
+repair:
+  fields:
+    intent:
+      required: true
+      selector:
+        text: {}
+    reason:
+      selector:
+        text: {}
+    apply:
+      selector:
+        boolean: {}
+retire:
+  fields:
+    intent:
+      required: true
+      selector:
+        text: {}
+    reason:
+      selector:
+        text: {}
+restore_retired:
+  fields:
+    intent:
+      required: true
+      selector:
+        text: {}

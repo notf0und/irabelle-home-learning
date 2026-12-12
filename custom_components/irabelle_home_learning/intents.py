@@ -36,11 +36,19 @@ from .const import (
     SPEAKER_SENSOR,
     INTENT_NAME_RE,
     SPEAKER_VARIABLES,
-    MAX_TEMPLATE_CHARS,
     SENTENCES_DIR,
     SIGNAL_UPDATED,
 )
 from .fileio import async_run
+from .actions import (
+    FetchError,
+    async_prefetch,
+    async_run_fetch,
+    cached_variables,
+    fetch_entities,
+    fetch_names,
+    normalise_fetch,
+)
 from .judge import Choice, JudgeError, Noul, async_ask, has_judge
 from .registration import export_intent_script, refresh_export  # noqa: F401 - public here
 from .learner import (
@@ -329,20 +337,73 @@ class LearnedIntentHandler(intent_helper.IntentHandler):
         return self._spec.response or self._spec.template
 
     async def async_handle(self, intent_obj: intent_helper.Intent) -> intent_helper.IntentResponse:
-        """Render the template with the slots and the asking user in scope."""
+        """Answer: run the routine or fetch, render the reply, and never speak a failure.
+
+        A learned answer used to be rendered bare, so anything that went wrong inside it was
+        Home Assistant's "An unexpected error occurred", read out loud: measured on
+        2026-12-12, "how is gonna be the weather tomorrow" matched `WeatherForecast`, whose
+        forecast attribute the weather integration had stopped providing, and its fallback
+        branch raised on `None | length`. The agent below would have answered it fine.
+
+        So every answer is checked before it is said (`answer_problem`), and one that raised
+        or came out wrong is answered by the agent instead (`health.async_answer_failed`),
+        while the failure is recorded and a repair is queued. A routine is different: it
+        acts, so it never hands the request on - that would act twice - and says what failed.
+        """
+        from .health import async_answer_failed, note_answered  # noqa: PLC0415 - imports this
+
         hass = intent_obj.hass
+        spec = self._spec
         slots = {
             key: (value or {}).get("value")
             for key, value in (intent_obj.slots or {}).items()
         }
         variables = await _speaker_variables(hass, intent_obj)
-        reply = self._spec.response or self._spec.template
-        rendered = template_helper.Template(reply, hass).async_render(
-            {**variables, **slots, "slots": slots}, parse_result=False
-        )
-        response = intent_obj.create_response()
-        response.async_set_speech(str(rendered).strip())
-        return response
+        if spec.steps:
+            from .routines import async_run_routine  # noqa: PLC0415 - imports this module
+
+            return await async_run_routine(
+                hass, spec, intent_obj, {**variables, **slots, "slots": slots}
+            )
+        reply = spec.response or spec.template
+        try:
+            fetched = await async_run_fetch(hass, spec.fetch) if spec.fetch else {}
+            rendered = template_helper.Template(reply, hass).async_render(
+                {**variables, **slots, "slots": slots, **fetched}, parse_result=False
+            )
+            text = str(rendered).strip()
+            problem = answer_problem(hass, spec, text)
+        except Exception as err:  # noqa: BLE001 - any failure is answered by the agent
+            text, problem = "", f"{type(err).__name__}: {err}"
+        if problem is None:
+            note_answered(hass, spec.name)
+            response = intent_obj.create_response()
+            response.async_set_speech(text)
+            return response
+        return await async_answer_failed(hass, spec, intent_obj, problem)
+
+
+def answer_problem(hass: HomeAssistant, spec: Any, text: str) -> str | None:
+    """Why a rendered answer must not be said, or None when it may.
+
+    Deterministic, and only what is certainly wrong: an empty answer, a literal ``None``, an
+    entity the reply reads that no longer exists (it would say "unknown"), or an attribute
+    it reads that the entity no longer has (it silently falls back to something else, which
+    is how a detailed forecast quietly became "I don't have a forecast"). An *unavailable*
+    entity is not on the list: "the TV is unavailable" is a true answer.
+    """
+    if not text:
+        return "the answer rendered empty"
+    if _LITERAL_NONE.search(text):
+        return f"the answer says None: {text[:120]!r}"
+    source = getattr(spec, "response", None) or getattr(spec, "template", "") or ""
+    wanted = set(template_entities(source)) | set(_QUOTED_ENTITY.findall(source))
+    gone = sorted(entity_id for entity_id in wanted if hass.states.get(entity_id) is None)
+    if gone:
+        return f"it reads {', '.join(gone)}, which no longer exists"
+    if absent := missing_attributes(hass, source):
+        return absent[0]
+    return None
 
 
 async def _speaker_variables(
@@ -466,12 +527,20 @@ def undeclared_variables(
     )
 
 
-def _render(hass: HomeAssistant, source: str, sample: dict[str, str] | None = None) -> str:
-    """What a template says right now, for a caller to show back to whoever wrote it."""
+def _render(
+    hass: HomeAssistant,
+    source: str,
+    sample: dict[str, str] | None = None,
+    extra: dict[str, Any] | None = None,
+) -> str:
+    """What a template says right now, for a caller to show back to whoever wrote it.
+
+    ``extra`` is what the intent's fetch returned (`actions.cached_variables`).
+    """
     try:
         return str(
             template_helper.Template(source, hass).async_render(
-                {**(sample or {}), "slots": sample or {}}, parse_result=False
+                {**(sample or {}), "slots": sample or {}, **(extra or {})}, parse_result=False
             )
         ).strip()
     except Exception:  # noqa: BLE001 - a render failure is the caller's business
@@ -483,6 +552,7 @@ def _check_template(
     source: str,
     defined: set[str] | None = None,
     sample: dict[str, str] | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> None:
     """Prove the template parses and renders before it is ever used.
 
@@ -494,7 +564,11 @@ def _check_template(
 
     A declared slot is rendered with the first of its values, so a template written around
     a slot is judged on one real answer rather than on undefined names left blank.
+
+    ``extra`` holds the responses of the intent's fetch, by variable name: they are defined
+    when it answers, so they are defined here, and the render reads the real data.
     """
+    defined = set(defined or ()) | set(extra or {})
     undefined = undeclared_variables(hass, source, defined)
     if undefined:
         raise LearnerError(
@@ -527,7 +601,7 @@ def _check_template(
 
     try:
         rendered = template_helper.Template(source, hass).async_render(
-            {**(sample or {}), "slots": sample or {}}, parse_result=False
+            {**(sample or {}), "slots": sample or {}, **(extra or {})}, parse_result=False
         )
     except Exception as err:  # noqa: BLE001 - any failure means "do not install"
         raise LearnerError(f"the template failed to render: {err}") from err
@@ -541,6 +615,12 @@ def _check_template(
         )
 
     text = str(rendered)
+    if not text.strip():
+        raise LearnerError(
+            "the template renders nothing at all - the house would say nothing. Check that "
+            "it reads the right part of the data (a fetched response is keyed by entity id, "
+            "e.g. daily['weather.home'].forecast)"
+        )
     if _LITERAL_NONE.search(text):
         raise LearnerError(
             f"the template renders {text.strip()[:120]!r} - a None in the answer "
@@ -563,8 +643,13 @@ async def async_learn_intent(
     source: str | None = None,
     response: str | None = None,
     slots: dict[str, Any] | None = None,
+    fetch: Any = None,
 ) -> dict[str, Any]:
     """Create a new intent (template + sentences) and make it live.
+
+    ``fetch`` is a list of response-only actions to call before rendering, each response a
+    template variable (`actions.py`). None keeps a correction's existing fetch; an empty
+    list removes it.
 
     ``slots`` declares the word-classes the wording varies by (``{"day": ["today",
     "tomorrow", ...]}``). Every example phrasing that contains one of a slot's values is
@@ -582,8 +667,6 @@ async def async_learn_intent(
             "the intent name must start with a letter and contain only letters, "
             "digits and underscores (for example WashingMachineStatus)"
         )
-    if len(template) > MAX_TEMPLATE_CHARS:
-        raise LearnerError(f"the template is too long (> {MAX_TEMPLATE_CHARS} chars)")
 
     owned = {spec.name for spec in data.intents}
     existing = await async_intent_names(hass)
@@ -631,8 +714,16 @@ async def async_learn_intent(
     _validate(kept, name, index, existing | {name}, declared=set(declared))
     if problem := speaker_scope_problem(hass, template, kept):
         raise LearnerError(problem)
+    if fetch is None and previous is not None:
+        fetched_spec = previous.fetch
+    else:
+        try:
+            fetched_spec = normalise_fetch(hass, fetch, reserved=set(declared)) or None
+        except FetchError as err:
+            raise LearnerError(str(err)) from err
+    extra = await _async_fetch_for_check(hass, fetched_spec)
     sample = slot_sample(declared)
-    _check_template(hass, template, defined=set(declared), sample=sample)
+    _check_template(hass, template, defined=set(declared), sample=sample, extra=extra)
 
     if previous is None and (
         duplicate := await async_duplicate_intent(hass, entry, kept, template, exclude=name)
@@ -684,7 +775,11 @@ async def async_learn_intent(
     reply = (response or "").strip() or (
         previous.response if previous is not None and previous.response else None
     )
-    await async_run(hass, write_response, path, name, reply or template, template)
+    if reply and reply != template:
+        _check_template(hass, reply, defined=set(declared), sample=sample, extra=extra)
+    await async_run(
+        hass, write_response, path, name, reply or template, template, fetch=fetched_spec or []
+    )
     spec = LearnedIntent(
         name=name,
         template=template,
@@ -694,6 +789,7 @@ async def async_learn_intent(
         source=source,
         slots=declared or None,
         file=relative,
+        fetch=fetched_spec,
     )
     data.intents = [s for s in data.intents if s.name != name] + [spec]
     register_intent(hass, spec)
@@ -711,7 +807,7 @@ async def async_learn_intent(
         "intent": name,
         "template": template,
         "response": reply or template,
-        "says": _render(hass, reply or template, sample)[:200],
+        "says": _render(hass, reply or template, sample, extra)[:200],
         "file": relative,
         "added": fresh,
         "already_present": [u for u in kept if u not in fresh],
@@ -723,9 +819,27 @@ async def async_learn_intent(
     }
     if declared:
         result["slots"] = declared
+    if fetched_spec:
+        result["fetch"] = fetched_spec
     data.last_result = result
     async_dispatcher_send(hass, SIGNAL_UPDATED)
     return result
+
+
+async def _async_fetch_for_check(
+    hass: HomeAssistant, fetch: list[dict[str, Any]] | None
+) -> dict[str, Any]:
+    """Run a fetch for a check, turning its failure into the refusal a model can act on."""
+    if not fetch:
+        return {}
+    try:
+        return await async_prefetch(hass, fetch)
+    except FetchError as err:
+        raise LearnerError(f"the fetch failed when it was tried: {err}") from err
+
+
+#: "Leave it as it is" for the optional parts of a correction.
+_KEEP: Any = object()
 
 
 async def async_update_template(
@@ -734,6 +848,8 @@ async def async_update_template(
     name: str,
     template: str,
     description: str | None = None,
+    *,
+    fetch: Any = _KEEP,
 ) -> dict[str, Any]:
     """Replace a learned intent's template, keeping its sentences.
 
@@ -749,10 +865,20 @@ async def async_update_template(
     template = tidy_punctuation(str(template).strip())
     if not template:
         raise LearnerError("the template is empty")
-    if len(template) > MAX_TEMPLATE_CHARS:
-        raise LearnerError(f"the template is too long (> {MAX_TEMPLATE_CHARS} chars)")
+    if fetch is _KEEP:
+        new_fetch = spec.fetch
+    else:
+        try:
+            new_fetch = normalise_fetch(hass, fetch, reserved=set(spec.slots or {})) or None
+        except FetchError as err:
+            raise LearnerError(str(err)) from err
+    extra = await _async_fetch_for_check(hass, new_fetch)
     _check_template(
-        hass, template, defined=set(spec.slots or {}), sample=slot_sample(spec.slots)
+        hass,
+        template,
+        defined=set(spec.slots or {}),
+        sample=slot_sample(spec.slots),
+        extra=extra,
     )
 
     updated = LearnedIntent(
@@ -763,6 +889,8 @@ async def async_update_template(
         source=f"review:{spec.source or 'unknown'}",
         slots=spec.slots,
         file=spec.file,
+        fetch=new_fetch,
+        learned_at=spec.learned_at,
     )
     data.intents = [s for s in data.intents if s.name != name] + [updated]
     register_intent(hass, updated)
@@ -775,6 +903,7 @@ async def async_update_template(
         name,
         updated.response or template,
         template,
+        fetch=new_fetch or [],
     )
     await async_save(hass, entry)
     await hass.services.async_call("conversation", "reload", {}, blocking=True)
@@ -785,7 +914,10 @@ async def async_update_template(
         "corrected": True,
         "warnings": warnings,
         "reads": _reads(hass, template),
+        "says": _render(hass, template, slot_sample(spec.slots), extra)[:200],
     }
+    if new_fetch:
+        data.last_result["fetch"] = new_fetch
     if warnings:
         _LOGGER.warning(
             "Irabelle Home Learning: the template for %s %s", name, "; ".join(warnings)
@@ -811,7 +943,15 @@ def _intent_slots(data: dict[str, Any], intent: str) -> set[str]:
     return {name for name in names if _SLOT_NAME.match(name)}
 
 
-def write_response(path: Path, intent: str, reply: str, template: str | None = None) -> None:
+def write_response(
+    path: Path,
+    intent: str,
+    reply: str,
+    template: str | None = None,
+    *,
+    fetch: Any = _KEEP,
+    steps: Any = _KEEP,
+) -> None:
     """Write one intent's reply into its learner-owned sentence file.
 
     This is where Home Assistant itself keeps the reply for a built-in intent -
@@ -827,6 +967,9 @@ def write_response(path: Path, intent: str, reply: str, template: str | None = N
 
     The reply is stored with its slot bindings (see `bind_slots`), and ``template`` without
     them, so the file shows both the text as written and the text as rendered.
+
+    ``fetch`` and ``steps`` are written beside them when given, kept as they are when not
+    (a reply edit must not drop the actions the reply depends on), and removed when empty.
     """
     data: dict[str, Any] = {"language": "en", "intents": {}}
     if path.exists():
@@ -836,9 +979,14 @@ def write_response(path: Path, intent: str, reply: str, template: str | None = N
             data = {"language": "en", "intents": {}}
     data.setdefault("language", "en")
     responses = data.setdefault("responses", {})
+    before = (responses.get("intents") or {}).get(intent) or {}
     entry: dict[str, Any] = {"default": bind_slots(reply, _intent_slots(data, intent))}
     if template and template.strip() and template.strip() != reply.strip():
         entry["template"] = template
+    for key, value in (("fetch", fetch), ("steps", steps)):
+        kept = before.get(key) if value is _KEEP else value
+        if kept:
+            entry[key] = kept
     responses.setdefault("intents", {})[intent] = entry
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml_util.dump(data), encoding="utf-8")
@@ -880,6 +1028,9 @@ def _did_you_mean(hass: HomeAssistant, unknown: list[str], limit: int = 4) -> st
     candidates = [state.entity_id for state in hass.states.async_all()]
     suggestions: list[str] = []
     for wanted in unknown[:limit]:
+        if (replacement := replacement_for(hass, wanted)) is not None:
+            suggestions.append(f"{wanted} -> {replacement}")
+            continue
         domain = wanted.partition(".")[0]
         words = {word for word in re.split(r"[^a-z0-9]+", wanted.lower()) if word}
         scored: list[tuple[float, str]] = []
@@ -894,6 +1045,58 @@ def _did_you_mean(hass: HomeAssistant, unknown: list[str], limit: int = 4) -> st
         if scored:
             suggestions.append(f"{wanted} -> {scored[0][1]}")
     return ("Did you mean: " + ", ".join(suggestions) + "? ") if suggestions else ""
+
+
+def _id_words(text: str) -> set[str]:
+    return {word for word in re.split(r"[^a-z0-9]+", (text or "").lower()) if word}
+
+
+def replacement_for(hass: HomeAssistant, entity_id: str) -> str | None:
+    """The entity that took over from one that was removed, when the registry can tell.
+
+    A word match alone guessed wrong on the live house: `sensor.home_uv_index` was removed by
+    a MetService update that added `sensor.north_shore_uv_index`, and the nearest *name* was
+    `sensor.openuv_max_uv_index` - another integration's sensor. The registry remembers what
+    a deleted entity belonged to (`deleted_entities`: platform and config entry), so the
+    replacement is looked for there first: the same domain, from the same config entry (or
+    platform), sharing the most words of the old id or its unique id.
+    """
+    from homeassistant.helpers import entity_registry as er  # noqa: PLC0415
+
+    try:
+        registry = er.async_get(hass)
+        gone = next(
+            (row for row in registry.deleted_entities.values() if row.entity_id == entity_id),
+            None,
+        )
+    except Exception:  # noqa: BLE001 - no registry (a bare test world) means no history
+        return None
+    if gone is None:
+        return None
+    domain = entity_id.partition(".")[0]
+    words = _id_words(entity_id.partition(".")[2]) | _id_words(str(gone.unique_id))
+    best: tuple[float, str] | None = None
+    for row in registry.entities.values():
+        if row.domain != domain or row.disabled_by or row.entity_id == entity_id:
+            continue
+        same_entry = bool(gone.config_entry_id) and row.config_entry_id == gone.config_entry_id
+        if not same_entry and row.platform != gone.platform:
+            continue
+        if hass.states.get(row.entity_id) is None:
+            continue
+        other = (
+            _id_words(row.entity_id.partition(".")[2])
+            | _id_words(str(row.unique_id))
+            | _id_words(str(row.translation_key or ""))
+            | _id_words(str(row.original_name or ""))
+        )
+        shared = len(words & other)
+        if not shared:
+            continue
+        score = shared + (0.5 if same_entry else 0.0) - 0.05 * len(other - words)
+        if best is None or score > best[0]:
+            best = (score, row.entity_id)
+    return best[1] if best else None
 
 
 def missing_attributes(hass: HomeAssistant, source: str) -> list[str]:
@@ -1458,7 +1661,7 @@ def _consolidate_files(
 
     # Harvest every sentence and reply this integration wrote, grouped by intent.
     items: dict[str, list[Any]] = {}
-    replies: dict[str, str] = {}
+    replies: dict[str, dict[str, Any]] = {}
     sources: list[Path] = []
     seen: dict[str, set[str]] = {}
     for path in sorted(root.glob(f"{FILE_PREFIX}*.yaml")):
@@ -1490,9 +1693,14 @@ def _consolidate_files(
                     if (spec := (content.get("lists") or {}).get(slot.strip())) is not None:
                         lists_by_intent.setdefault(name, {})[slot.strip()] = spec
         for name, body in ((content.get("responses") or {}).get("intents") or {}).items():
-            reply = (body or {}).get("default")
-            if isinstance(reply, str) and reply.strip():
-                replies.setdefault(str(name), reply)
+            # The whole entry, not only `default`: the computation (`template`), the actions
+            # the reply reads (`fetch`) and a routine's `steps` live beside it, and an
+            # entry moved without them is a reply that renders nothing or a routine that
+            # does nothing.
+            if isinstance(body, dict) and any(
+                isinstance(value, str) and value.strip() for value in body.values()
+            ):
+                replies.setdefault(str(name), dict(body))
 
     # Anything that ended up with no sentences at all is not an intent any more.
     planned: dict[Path, dict[str, Any]] = {}
@@ -1509,7 +1717,7 @@ def _consolidate_files(
         if declared := lists_by_intent.get(name):
             content["lists"] = declared
         if reply := replies.get(name):
-            content["responses"] = {"intents": {name: {"default": reply}}}
+            content["responses"] = {"intents": {name: reply}}
         planned[path] = content
         files_by_intent[name] = relative
 
@@ -1583,7 +1791,8 @@ async def async_set_response(
         raise LearnerError("a response cannot be empty")
     original, reply = reply, tidy_punctuation(reply)
     sample = slot_sample(spec.slots)
-    _check_template(hass, reply, defined=set(spec.slots or {}), sample=sample)
+    extra = await _async_fetch_for_check(hass, spec.fetch)
+    _check_template(hass, reply, defined=set(spec.slots or {}), sample=sample, extra=extra)
 
     path = Path(hass.config.path(spec.file))
     await async_run(hass, write_response, path, name, reply, spec.template)
@@ -1597,7 +1806,7 @@ async def async_set_response(
     data.last_result = {
         "intent": name,
         "response": reply,
-        "says": _render(hass, reply, sample)[:200],
+        "says": _render(hass, reply, sample, extra)[:200],
         "warnings": warnings,
         "reads": _reads(hass, reply),
     }
