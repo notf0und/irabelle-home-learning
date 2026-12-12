@@ -132,7 +132,7 @@
         },
         "fetch": {
           "name": "Fetch",
-          "description": "Response-only actions to call before the template renders, each response a template variable, e.g. [{\"action\": \"weather.get_forecasts\", \"target\": {\"entity_id\": \"weather.home\"}, \"data\": {\"type\": \"daily\"}, \"as\": \"daily\"}]."
+          "description": "Response-only actions to call before the template renders: a list of items with action, target, data and as (the variable name), e.g. action weather.get_forecasts on weather.home with type daily as daily. Each response becomes a template variable."
         }
       }
     },
