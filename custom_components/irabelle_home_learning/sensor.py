@@ -79,6 +79,20 @@ class LearnedPhrasesSensor(HomeLearningSensor):
 
     _attr_name = "Learned phrases"
     _attr_icon = "mdi:school-outline"
+    # These attributes are the whole learned list, every intent and the stats: well over the
+    # recorder's 16 KB limit, so it dropped *all* attributes with a warning on every write.
+    # They stay on the live state (dashboards, templates); only the history copy is skipped.
+    _unrecorded_attributes = frozenset(
+        {
+            "learned",
+            "phrase_intents",
+            "files",
+            "learned_intents",
+            "quarantined",
+            "last_result",
+            "stats",
+        }
+    )
 
     def __init__(self, entry: ConfigEntry) -> None:
         super().__init__(entry, "learned_phrases")
