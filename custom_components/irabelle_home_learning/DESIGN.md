@@ -490,6 +490,19 @@ twice and every request for the forecast was answered "An unexpected error occur
   marks each finding `hard`) and queues repairs. At startup it only finds; the first repairs
   wait three minutes, until the tool APIs are registered.
 
+### Feedback on the answer just given (`feedback.py`)
+
+A learned answer is said locally and the next wake word starts a new conversation, so "your
+reply should be more complete" reached a model that never saw the reply (and the learner's
+about-the-assistant gate dropped it). The learned-intent handler now remembers its last answer
+per satellite/device/user, in memory, for 5 minutes. The agent checks a new sentence from the same device before
+delegating: a word list first (so ordinary requests cost nothing), then one judge question
+shown the question, the answer and the sentence. A confirmed correction runs `async_repair`
+with `instruction=`, which uses the same evidence and the same checks. It renders with the slot values just
+asked, is recorded under `health[intent]["feedback"]` (not `repair`: no 12-hour block, no
+retirement count), and the result is spoken. After 30 s the person hears "still working" and
+the change lands in the background.
+
 ### Fetch (`actions.py`)
 
 A learned answer may call up to four **response-only** actions before rendering

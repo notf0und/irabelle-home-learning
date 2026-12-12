@@ -254,6 +254,17 @@ under them, this is what happens instead of "An unexpected error occurred":
    go back to the agent and can be learned again. Retired files are deleted after 30 days;
    `restore_retired` brings one back.
 
+### "Your reply should be more complete"
+
+Within five minutes of a learned answer, a sentence from the **same device** that asks for
+that answer to be different ("your reply should be more complete", "also tell me the UV",
+"that was too long") changes it. The house remembers the last learned answer per satellite.
+The classification model confirms the sentence is about that answer, and the processing model
+rewrites it under the same checks as a repair. You then hear the new version for the question
+you just asked ("Done. From now on I'll say: …"), or why it could not be done. Say it again
+("shorter") to keep refining. Corrections are kept in the intent's health record
+(`feedback`) and do not count as failures.
+
 ### Answers that fetch data
 
 Some data is in no entity's attributes: since the weather integrations moved forecasts to

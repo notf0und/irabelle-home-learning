@@ -39,6 +39,7 @@ from homeassistant.helpers import intent
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .agents import AgentView, agent_subentries, settings
+from .feedback import async_handle_feedback
 from .autolearn import async_consider_turn
 from .const import (
     CONF_DELEGATE_AGENT,
@@ -208,6 +209,25 @@ class HomeLearningConversationEntity(conversation.ConversationEntity):
         if delegate is None:
             return _error_result(
                 user_input, "There is no assistant configured to answer this."
+            )
+
+        # "Your reply should be more complete", said just after a learned answer on this
+        # device: a correction of that answer, which the agent below never saw and could not
+        # find (`feedback.py`). Anything else - and any failure here - goes on as before.
+        try:
+            said = await async_handle_feedback(self.hass, self.entry, user_input)
+        except Exception:  # noqa: BLE001 - never lose a turn to the feedback check
+            _LOGGER.exception("Irabelle Home Learning could not check %r for feedback", user_input.text)
+            said = None
+        if said is not None:
+            response = intent.IntentResponse(language=user_input.language or "")
+            response.async_set_speech(said)
+            try:
+                ensure_answer_in_log(chat_log, self.entity_id, said)
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("Irabelle Home Learning could not log the feedback answer", exc_info=True)
+            return conversation.ConversationResult(
+                response=response, conversation_id=user_input.conversation_id
             )
 
         result, failure = await self._ask(user_input, delegate)

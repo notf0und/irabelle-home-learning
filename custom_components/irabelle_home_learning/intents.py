@@ -377,6 +377,10 @@ class LearnedIntentHandler(intent_helper.IntentHandler):
             text, problem = "", f"{type(err).__name__}: {err}"
         if problem is None:
             note_answered(hass, spec.name)
+            # So "your reply should be more complete", said next, knows which answer it means.
+            from .feedback import remember_answer  # noqa: PLC0415
+
+            remember_answer(hass, intent_obj, spec.name, text, slots)
             response = intent_obj.create_response()
             response.async_set_speech(text)
             return response

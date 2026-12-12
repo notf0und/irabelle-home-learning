@@ -373,3 +373,140 @@ class Observed(fixtures.WorldCase):
         entry = call("HassTurnOn", {}, ok=None)
         _read_result(entry, "done")
         self.assertIsNone(entry["ok"])
+
+
+class Feedback(fixtures.WorldCase):
+    """ "Your reply should be more complete", said right after a learned answer."""
+
+    async def asyncSetUp(self) -> None:  # noqa: N802
+        await super().asyncSetUp()
+        from homeassistant.core import Context
+
+        self.Context = Context
+        self.model_calls: list[str] = []
+        self.proposal = {
+            "verdict": "fix",
+            "template": "On {{ day }} it will be {{ states('weather.home') }}, high of 24.",
+            "fetch": "",
+            "reason": "added the high",
+        }
+
+        async def generate(call):
+            self.model_calls.append(call.data["task_name"])
+            if call.data["task_name"] == "classify":
+                return {
+                    "data": {
+                        name.split("__")[0] + "__true": 0.95 for name in call.data["structure"]
+                    }
+                }
+            return {"data": dict(self.proposal)}
+
+        self.hass.services.async_register(
+            "ai_task", "generate_data", generate, supports_response=SupportsResponse.ONLY
+        )
+        self.hass.states.async_set("ai_task.model", "unknown")
+        self.entry.options.update(judge="ai_task.model", ai_task_entity="ai_task.model")
+        fixtures.add_entity(self.hass, "weather.home", "sunny", name="Home")
+        path = self.write_file(
+            "learned-probeintent.yaml",
+            "language: en\nintents:\n  ProbeIntent:\n    data:\n    - sentences:\n"
+            "      - weather {day}\nlists:\n  day:\n    values:\n    - today\n    - tomorrow\n",
+        )
+        self.spec = LearnedIntent(
+            name="ProbeIntent",
+            template="On {{ day }} it will be {{ states('weather.home') }}.",
+            slots={"day": {"values": ["today", "tomorrow"]}},
+            file="custom_sentences/en/learned-probeintent.yaml",
+        )
+        write_response(path, "ProbeIntent", self.spec.template)
+        self.entry.runtime_data.intents = [self.spec]
+        register_intent(self.hass, self.spec)
+
+    async def answer(self, satellite: str = "assist_satellite.kitchen") -> str:
+        response = await intent_helper.async_handle(
+            self.hass,
+            "conversation",
+            "ProbeIntent",
+            {"day": {"value": "tomorrow"}},
+            text_input="weather tomorrow",
+            satellite_id=satellite,
+        )
+        return response.speech["plain"]["speech"]
+
+    def said(self, text: str, satellite: str = "assist_satellite.kitchen"):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            text=text,
+            device_id=None,
+            satellite_id=satellite,
+            context=self.Context(),
+            language="en",
+            conversation_id=None,
+        )
+
+    async def test_a_plain_request_is_not_feedback(self):
+        from custom_components.irabelle_home_learning.feedback import looks_like_feedback
+
+        self.assertFalse(looks_like_feedback("turn on the kitchen light"))
+        self.assertTrue(looks_like_feedback("your reply should be more complete"))
+
+    async def test_feedback_changes_the_answer_just_given_and_says_the_new_one(self):
+        from custom_components.irabelle_home_learning.feedback import async_handle_feedback
+
+        self.assertEqual(await self.answer(), "On tomorrow it will be sunny.")
+        said = await async_handle_feedback(
+            self.hass, self.entry, self.said("your reply should be more complete")
+        )
+        # The new answer, for the question just asked ("tomorrow"), not the first slot value.
+        self.assertEqual(said, "Done. From now on I'll say: On tomorrow it will be sunny, high of 24.")
+        self.assertEqual(await self.answer(), "On tomorrow it will be sunny, high of 24.")
+        record = self.entry.runtime_data.health["ProbeIntent"]
+        self.assertEqual(record["feedback"][-1]["outcome"], "fixed")
+        # A correction is not a repair: it neither blocks the next one nor counts to retire.
+        self.assertNotIn("repair", record)
+
+    async def test_feedback_from_another_device_is_not_about_this_answer(self):
+        from custom_components.irabelle_home_learning.feedback import async_handle_feedback
+
+        await self.answer("assist_satellite.kitchen")
+        said = await async_handle_feedback(
+            self.hass,
+            self.entry,
+            self.said("your reply should be more complete", "assist_satellite.bedroom"),
+        )
+        self.assertIsNone(said)
+        self.assertEqual(self.model_calls, [])
+
+    async def test_feedback_long_after_the_answer_is_not_about_it(self):
+        from custom_components.irabelle_home_learning import feedback
+
+        await self.answer()
+        for last in self.hass.data[feedback._DATA].values():
+            last["at"] -= feedback.FEEDBACK_WINDOW + 1
+        said = await feedback.async_handle_feedback(
+            self.hass, self.entry, self.said("your reply should be more complete")
+        )
+        self.assertIsNone(said)
+
+    async def test_what_the_house_cannot_provide_is_said_and_nothing_changes(self):
+        from custom_components.irabelle_home_learning.feedback import async_handle_feedback
+
+        await self.answer()
+        self.proposal = {"verdict": "cannot", "reason": "nothing in the house measures pollen"}
+        said = await async_handle_feedback(
+            self.hass, self.entry, self.said("you should include the pollen count")
+        )
+        self.assertEqual(said, "I couldn't change that answer: nothing in the house measures pollen")
+        self.assertEqual(await self.answer(), "On tomorrow it will be sunny.")
+
+    async def test_a_broken_proposal_is_refused_and_the_old_answer_kept(self):
+        from custom_components.irabelle_home_learning.feedback import REFUSED, async_handle_feedback
+
+        await self.answer()
+        self.proposal = {**self.proposal, "template": "UV {{ states('sensor.nowhere') }}"}
+        said = await async_handle_feedback(
+            self.hass, self.entry, self.said("your reply should be more complete")
+        )
+        self.assertEqual(said, REFUSED)
+        self.assertEqual(await self.answer(), "On tomorrow it will be sunny.")

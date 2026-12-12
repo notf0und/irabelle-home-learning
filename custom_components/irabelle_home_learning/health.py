@@ -393,11 +393,27 @@ async def async_answer_failed(
 # --------------------------------------------------------------------------
 
 
-REPAIR_INSTRUCTIONS = """\
+SITUATION_BROKEN = """\
 A learned answer in this smart home has stopped working. It was right when it was learned;
 since then something in the house changed under it - an entity was removed or renamed, or an
 integration stopped providing an attribute and now answers through an action instead. Fix it
-so the same request gets a correct answer again, from what the house has NOW.
+so the same request gets a correct answer again, from what the house has NOW."""
+
+SITUATION_FEEDBACK = """\
+A person asked this smart home {asked!r}, a learned answer replied {said!r}, and then the
+person said: {instruction!r}. Change the learned answer so it does what they asked, for every
+way of asking it - using only what the house has: the entities, their attributes, and the
+data the actions below return. If they asked for something nothing in the house provides,
+answer verdict "cannot" and say what is missing."""
+
+KEEP_BROKEN = "- Keep the reply's wording and what it tells the person; change only what reads the data."
+KEEP_FEEDBACK = (
+    "- Do what the person asked and keep everything else the reply already tells; keep its "
+    "tone. One spoken paragraph, no lists or markdown."
+)
+
+REPAIR_INSTRUCTIONS = """\
+${situation}
 
 THE INTENT
 ${intent}
@@ -438,7 +454,7 @@ WHAT THOSE ACTIONS RETURN RIGHT NOW (real responses, cut short)
 ${examples}
 ${previous}
 How to fix it:
-- Keep the reply's wording and what it tells the person; change only what reads the data.
+${keep}
 - An attribute that is gone and an action that returns the same data means: fetch it. A
   fetch is a JSON list, each item {"action": "<domain.service>", "target": {"entity_id":
   "<id>"}, "data": {<fields>}, "as": "<variable>"}. The response is keyed by entity id:
@@ -574,6 +590,8 @@ async def async_repair(
     reason: str = "",
     force: bool = False,
     apply: bool = True,
+    instruction: str | None = None,
+    heard: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Ask the processing model to fix one broken learned intent, and install what passes.
 
@@ -627,6 +645,10 @@ async def async_repair(
         problems = list((drift or {}).get("problems") or [])
         if reason and reason not in problems:
             problems.insert(0, reason)
+        if instruction:
+            # A correction (`feedback.py`): nothing has to be broken for a person to want
+            # more, and what they said is the first thing to address.
+            problems.insert(0, f"the person asked: {instruction!r}")
         if not problems:
             outcome.update(outcome="healthy", detail="nothing is wrong with it now")
             health["repair"] = outcome
@@ -671,11 +693,34 @@ async def async_repair(
             "attributes": _prompt_attributes(hass, phrasings[0] if phrasings else name, source),
             "actions": describe_actions(actions),
             "examples": await _examples(hass, actions),
+            "situation": SITUATION_BROKEN,
+            "keep": KEEP_BROKEN,
         }
+        if instruction:
+            heard = heard or {}
+            base.update(
+                situation=SITUATION_FEEDBACK.format(
+                    asked=heard.get("asked") or "(not recorded)",
+                    said=heard.get("said") or "(not recorded)",
+                    instruction=instruction,
+                ),
+                keep=KEEP_FEEDBACK,
+                reference="(this is a change the person asked for; see above)",
+            )
 
         previous = ""
         attempts: list[dict[str, Any]] = []
         sample = slot_sample(spec.slots)
+        # What the person hears after a correction is the answer to the question they just
+        # asked ("tomorrow"), not to the first slot value.
+        spoken = {
+            **sample,
+            **{
+                key: str(value)
+                for key, value in ((heard or {}).get("slots") or {}).items()
+                if key in (spec.slots or {})
+            },
+        }
         installed = False
         for attempt in range(1, REPAIR_ATTEMPTS + 1):
             extra: dict[str, Any] = {}
@@ -707,6 +752,7 @@ async def async_repair(
             why = str(payload.get("reason") or "").strip()
             if verdict != "fix":
                 attempts.append({"attempt": attempt, "verdict": "cannot", "reason": why})
+                outcome.update(outcome="cannot", reason=why)
                 break
             template = str(payload.get("template") or "").strip()
             try:
@@ -738,7 +784,7 @@ async def async_repair(
                 )
                 continue
 
-            says = _render(hass, template, sample, extra)
+            says = _render(hass, template, spoken, extra)
             warnings = reply_problems(says)
             attempts.append({"attempt": attempt, "says": says[:300], "warnings": warnings, "reason": why})
             if not apply:
@@ -774,11 +820,7 @@ async def async_repair(
         outcome["attempts"] = attempts
         outcome["problems"] = problems
         health = record(data, name)
-        health["repair"] = {key: value for key, value in outcome.items() if key != "attempts"}
-        health["repair"]["attempts"] = len(attempts)
-        # Why each try was refused, short: the only record of it, since the log is often
-        # filtered and the next repair is 12 hours away.
-        health["repair"]["tries"] = [
+        tries = [
             {
                 key: (str(value)[:240] if isinstance(value, str) else value)
                 for key, value in item.items()
@@ -786,6 +828,42 @@ async def async_repair(
             }
             for item in attempts
         ]
+        if instruction:
+            # A correction is not a repair: it neither blocks the next repair for 12 hours
+            # nor counts towards retiring the answer. Its own short history instead.
+            history = health.setdefault("feedback", [])
+            history.append(
+                {
+                    "at": outcome["at"],
+                    "instruction": instruction[:200],
+                    "outcome": outcome.get("outcome"),
+                    "says": (outcome.get("says") or "")[:300],
+                    "tries": tries,
+                }
+            )
+            del history[:-5]
+            if installed:
+                _LOGGER.warning(
+                    "Irabelle Home Learning changed %s as asked (%r): it now says %r",
+                    name,
+                    instruction,
+                    outcome.get("says"),
+                )
+            else:
+                _LOGGER.warning(
+                    "Irabelle Home Learning could not change %s as asked (%r): %s",
+                    name,
+                    instruction,
+                    "; ".join(str(t.get("error") or t.get("reason") or "") for t in tries),
+                )
+            await async_save(hass, entry)
+            async_dispatcher_send(hass, SIGNAL_UPDATED)
+            return outcome
+        health["repair"] = {key: value for key, value in outcome.items() if key != "attempts"}
+        health["repair"]["attempts"] = len(attempts)
+        # Why each try was refused, short: the only record of it, since the log is often
+        # filtered and the next repair is 12 hours away.
+        health["repair"]["tries"] = tries
         health["failures_since_repair"] = 0
         if installed:
             health["consecutive"] = 0
