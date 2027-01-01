@@ -559,6 +559,7 @@ suite can run against a live installation without touching it.
 
 | File | Pins down |
 |---|---|
+| `test_new_each_time.py` | stories, jokes and poems are never learned, and what only looks like one still is |
 | `test_sentences.py` | punctuation stripped on write, apostrophes kept, follow-up words, filenames, the wording checks |
 | `test_hassil_rules.py` | against hassil itself: a stored `?` never matches, an undeclared `{slot}` raises at match time, a wildcard list dies if it carries a `values` key |
 | `test_slots.py` | what a model may declare, and how example phrasings fold onto `{day}` |
@@ -597,6 +598,12 @@ local voice.
   phrase that will keep reaching the agent.
 * **A follow-up is not a phrasing.** "when?" means whatever the previous turn said, so a phrase
   made *only* of follow-up words is refused. Person words are exempt, so "who am i" is learnable.
+* **A story is not an answer.** A request for something made up afresh (a story, a joke, a poem) is
+  said again in the same words, which is exactly what gets a request learned, and is the one kind
+  that must not get the same reply twice. Measured: one story was learned, then "another story" and
+  "a story on a thousand words" were bound to it. `asks_for_something_new` keeps these out of the
+  automatic learning and the teaching tools, without asking a model; the `learn` services still do
+  what they are told. English only. (`test_new_each_time.py`)
 * **Never re-target.** A phrase bound to a different intent is refused, and a phrase the matcher
   already answers is skipped even from a hand-written file; colliding variants are dropped rather
   than aborting the write.

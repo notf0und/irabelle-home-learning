@@ -62,6 +62,7 @@ from .learner import (
     language_of,
     learned_phrases,
     min_occurrences,
+    asks_for_something_new,
     names_nothing,
     normalize_sentence,
     record_observation,
@@ -198,7 +199,9 @@ variable, keyed by entity id: `daily['weather.home'].forecast[1]` is tomorrow. N
 inside data; let the slot pick the part of the response to read. Only these actions are
 allowed, because they only return data.
 
-- "ignore": everything else - a one-off, something that depends on a live value no
+- "ignore": everything else - a one-off, something to be made up afresh each time (a story,
+  a joke, a poem: the person wants a new one, and a length or a topic is part of the
+  request, not another way of saying it), something that depends on a live value no
   template can read, something needing judgement or conversation, or anything you are not
   certain would be answered identically every time.
 
@@ -813,6 +816,10 @@ def _rate_limited(entry_id: str) -> bool:
     return False
 
 
+#: Why a request for a story or a joke is never learned.
+NEW_EACH_TIME = "asks for something new each time, so a stored answer would be the wrong one"
+
+
 async def _generalize(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -822,6 +829,12 @@ async def _generalize(
     correction: str | None = None,
 ) -> dict[str, Any] | None:
     """Ask a model whether this request can be made local, and act on the answer."""
+    if asks_for_something_new(row.utterance):
+        # Recorded before the rule existed, and now being reconsidered.
+        row.state = "ignored"
+        row.note = NEW_EACH_TIME
+        await async_save(hass, entry)
+        return {"action": "ignore", "reason": row.note}
     entity_id = _ai_task_for(hass, entry)
     if entity_id is None:
         row.note = "no ai_task entity to generalise with"
@@ -2761,6 +2774,14 @@ async def _consider_turn(
             await async_save(hass, entry)
             return None
         await async_save(hass, entry)
+        return None
+
+    # A story, a joke, a poem: said again in the same words, and wanted different each time.
+    # Said twice is what makes a request worth learning, so nothing later would stop it.
+    if asks_for_something_new(utterance):
+        _LOGGER.info(
+            "Irabelle Home Learning left %r alone: it asks for something new each time", utterance
+        )
         return None
 
     # Asked before the row exists, so a sentence about the assistant leaves no trace at

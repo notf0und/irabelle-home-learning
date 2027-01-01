@@ -62,6 +62,7 @@ MAX_EXPOSED_INTENTS = 25
 from .learner import (
     LearnerError,
     allowed_platforms,
+    asks_for_something_new,
     async_forget,
     async_intent_names,
     async_learn,
@@ -311,6 +312,20 @@ class ListIntentsTool(Tool):
         }
 
 
+def _new_each_time(utterances: list[str]) -> JsonObjectType | None:
+    """Refuse to teach a request for a story or a joke; None when there is none."""
+    asked = [text for text in utterances if asks_for_something_new(text)]
+    if not asked:
+        return None
+    return {
+        "success": False,
+        "error": (
+            f"not learned: {asked[0]!r} asks for something new each time, so a stored answer "
+            "would be the wrong one. Write a new one whenever it is asked."
+        ),
+    }
+
+
 class LearnUtteranceTool(Tool):
     """Bind new wording to an intent that already exists."""
 
@@ -336,6 +351,8 @@ class LearnUtteranceTool(Tool):
         entries = _entries(hass)
         if not entries:
             return {"success": False, "error": "the Irabelle Home Learning integration is not set up"}
+        if refused := _new_each_time(tool_input.tool_args["utterances"]):
+            return refused
         try:
             result = await async_learn(
                 hass,
@@ -398,6 +415,8 @@ class LearnIntentTool(Tool):
         entries = _entries(hass)
         if not entries:
             return {"success": False, "error": "the Irabelle Home Learning integration is not set up"}
+        if refused := _new_each_time(tool_input.tool_args["utterances"]):
+            return refused
         try:
             result = await async_learn_intent(
                 hass,

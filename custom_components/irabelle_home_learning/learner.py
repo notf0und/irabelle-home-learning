@@ -354,6 +354,44 @@ def names_nothing(text: str) -> bool:
     return bool(words) and all(word in _FOLLOW_UP_WORDS for word in words)
 
 
+#: Things a person asks to have *made up*: the point is that the next one is different.
+_MADE_UP = (
+    r"(?:(?:bedtime|fairy|ghost|short|love|horror|funny|scary|knock knock|dad) )*"
+    r"(?:stor(?:y|ies)|fairy ?tales?|tales?|jokes?|poems?|poetry|riddles?|limericks?|haikus?|"
+    r"rhymes?|tongue twisters?|fun facts?|song lyrics|lullab(?:y|ies))"
+)
+
+#: Asking for one of those. Strict on purpose, in both directions that matter: the verb has to
+#: ask for the thing itself ("tell me what song is playing" does not), and the thing has to
+#: end the request or be followed by how it should be ("a story *about* dragons", "*on* a
+#: thousand words"), so "add a poem book to the list" and "turn on story time" stay learnable.
+_ASKS_FOR_SOMETHING_NEW = re.compile(
+    r"\b(?:(?:tell|read|write|give|sing|recite|invent|compose|create|make(?: up)?|come up with|"
+    r"think of|hear|say|do|know|have|want|need|share)\b"
+    r"(?: (?:me|us|him|her|them|the kids|the children))?"
+    r"(?: (?:a|an|another|one more|some|some more|more|any|your|your best|a few|two|three))"
+    r"(?: (?:new|different|nice|good|quick|long|longer|little|really|very|other|original|silly|cute))*"
+    r"(?: (?:\w+ ){1,4}(?:words?|characters?|minutes?|lines?))?"
+    rf" {_MADE_UP}"
+    r"(?= (?:about|of|on|in|with|for|to|that|where|who|from|using|like|please|now|then|again|"
+    r"today|tonight|instead|so|and|or|involving|featuring)\b|$)"
+    r"|(?:tell|say|sing) (?:(?:me|us) )?something (?:new|funny|interesting|nice|silly)\b"
+    r"|make (?:me|us) laugh\b"
+    r"|story ?telling\b)"
+)
+
+
+def asks_for_something_new(text: str) -> bool:
+    """Whether a request is for something written afresh each time: a story, a joke, a poem.
+
+    Such a request is said again and again in the same words, which is all the evidence the
+    learner goes by, and its answer is the one thing that must *not* come back the same.
+    Measured: one story was learned for "tell me a story", and then "another story" and "a
+    story on a thousand words" were bound to it as further ways of asking for it.
+    """
+    return bool(_ASKS_FOR_SOMETHING_NEW.search(normalize_sentence(text)))
+
+
 #: How a Home Assistant template reads an entity: the call forms, and attribute
 #: access. Deliberately not a bare `word.word` pattern, so ordinary prose with a
 #: full stop in it cannot be mistaken for an entity id.
